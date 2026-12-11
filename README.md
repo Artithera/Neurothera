@@ -70,3 +70,7 @@ cargo run --release --locked -- compare model.gguf 0 256 0.50 0.05 - - 64
 ```
 
 Compare five diagnostic rankings and an optional sixth predictive baseline. Arguments are layer, group size, retention, relative error tolerance, evaluation f32 path (or dash), calibration f32 path (or dash), and research workspace MiB. Use [real activation format](docs/ACTIVATIONS.md) for independent captured hidden activations. A temporary packed layer layout reduces fragmented reads, with preparation cost reported separately and matched original GGUF dense control. Online gate and activation timing includes ranking. Peak process working set is reported on Windows and Linux. This is not a GPU residency engine. The original [retention experiment](docs/RETENTION_BASELINE.md) is preserved. No CUDA, GPU telemetry, energy measurement or end to end inference is implemented yet.
+
+### Studio interface
+
+The native Windows GUI uses a dark, resizable two panel workspace with model browsing, live experiment status, a selectable monospace results console, copy and clear actions, and nonblocking experiment execution. Dark title bars and native control scrollbars depend on Windows theme support. The research engine and CLI are unchanged.
