@@ -14,6 +14,10 @@ pub struct Tensor {
 pub struct Model {
     pub architecture: String,
     pub tensors: Vec<Tensor>,
+    pub alignment:u64,
+    pub metadata_end:u64,
+    pub file_type_pos:Option<u64>,
+    pub split:bool,
 }
 
 pub fn geometry(kind: u32) -> Result<(u64,u64)> {
@@ -24,7 +28,7 @@ pub fn geometry(kind: u32) -> Result<(u64,u64)> {
         13 => (256,176), 14 => (256,210), 15 => (256,292),
         16 => (256,66), 17 => (256,74), 18 => (256,98), 19 => (256,50),
         21 => (256,110), 22 => (256,82), 23 => (256,136),
-        24 => (1,1), 25 => (1,2), 26 => (1,4), 27 | 28 => (1,8), 29 => (256,56),
+        24 => (1,1), 25 => (1,2), 26 => (1,4), 27 | 28 => (1,8), 29 => (256,56), 34 => (256,54), 35 => (256,66), 42 => (64,18),
         _ => return Err(format!("unsupported GGML type {kind}").into()),
     })
 }
@@ -79,10 +83,14 @@ impl Model {
         let mut alignment = 32u64;
         let mut architecture = String::from("unknown");
         let mut keys = HashSet::new();
+        let mut file_type_pos=None;
+        let mut split=false;
         for _ in 0..nk {
             let key = r.string()?;
             if !keys.insert(key.clone()) { return Err("duplicate metadata key".into()); }
             let kind = r.u32()?;
+            if key.starts_with("split.") {split=true;}
+            if key=="general.file_type" && kind==4 {file_type_pos=Some(r.pos()?);}
             match (key.as_str(), kind) {
                 ("general.alignment",4) => alignment = r.u32()? as u64,
                 ("general.architecture",8) => architecture = r.string()?,
@@ -91,6 +99,7 @@ impl Model {
             }
         }
         if alignment == 0 || !alignment.is_power_of_two() || alignment > 1048576 { return Err("invalid alignment".into()); }
+        let metadata_end=r.pos()?;
         let mut tensors = Vec::with_capacity(nt as usize);
         let mut names = HashSet::new();
         for _ in 0..nt {
@@ -122,7 +131,7 @@ impl Model {
         }
         ranges.sort_unstable();
         if ranges.windows(2).any(|p| p[0].1 > p[1].0) { return Err("overlapping tensors".into()); }
-        Ok(Self { architecture,tensors })
+        Ok(Self { architecture,tensors,alignment,metadata_end,file_type_pos,split })
     }
     pub fn tensor(&self, name: &str) -> Result<&Tensor> {
         self.tensors.iter().find(|t| t.name == name).ok_or_else(|| format!("missing tensor {name}").into())

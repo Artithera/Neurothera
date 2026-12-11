@@ -4,7 +4,7 @@ use std::{fs::File, io::{Read,Seek,SeekFrom}, path::Path, time::Instant};
 const GROUP: usize = 256;
 const IQ4: [f32;16] = [-127.,-104.,-83.,-65.,-49.,-35.,-22.,-10.,1.,13.,25.,38.,53.,69.,89.,113.];
 
-fn half(b: &[u8]) -> f32 {
+pub(crate) fn half(b: &[u8]) -> f32 {
     let h = u16::from_le_bytes([b[0],b[1]]);
     let sign = if h & 0x8000 == 0 { 1.0 } else { -1.0 };
     let e = (h >> 10) & 31;
@@ -15,7 +15,7 @@ fn half(b: &[u8]) -> f32 {
         _ => sign * (1.0 + m/1024.0) * 2f32.powi(e as i32-15),
     }
 }
-pub(crate) fn supported(t: u32) -> bool { matches!(t,0|1|2|8|12|13|14|20|23|30) }
+pub(crate) fn supported(t: u32) -> bool { matches!(t,0|1|2|8|12|13|14|20|23|30|42) }
 fn scale_min(s: &[u8], j: usize) -> (f32,f32) {
     if j < 4 { ((s[j]&63) as f32,(s[j+4]&63) as f32) }
     else { (((s[j+4]&15)|((s[j-4]>>6)<<4)) as f32,((s[j+4]>>4)|((s[j]>>6)<<4)) as f32) }
@@ -23,6 +23,10 @@ fn scale_min(s: &[u8], j: usize) -> (f32,f32) {
 
 pub(crate) fn block_dot(kind: u32, b: &[u8], x: &[f32]) -> f32 {
     match kind {
+        42 => {
+            let d=half(b);
+            x.iter().enumerate().map(|(i,&v)|v*((b[2+i/4]>>(2*(i%4))&3) as f32-1.)).sum::<f32>()*d
+        }
         0 => f32::from_le_bytes(b.try_into().unwrap())*x[0],
         1 => half(b)*x[0],
         30 => f32::from_bits((u16::from_le_bytes([b[0],b[1]]) as u32)<<16)*x[0],

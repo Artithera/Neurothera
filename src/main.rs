@@ -2,6 +2,7 @@ mod gguf;
 mod probe;
 mod research;
 mod memory;
+mod ternary;
 #[cfg(windows)] mod gui;
 
 use std::{env, error::Error, path::Path, process::Command};
@@ -44,6 +45,9 @@ fn run() -> Result<()> {
             #[cfg(windows)] { gui::run()?; }
             #[cfg(not(windows))] { return Err("native GUI requires Windows".into()); }
         }
+        Some("ternary") if (3..=4).contains(&args.len()) => {
+            ternary::convert(Path::new(&args[1]),Path::new(&args[2]),args.get(3).map(String::as_str).unwrap_or("ffn"))?;
+        }
         Some("baseline") if args.len() >= 3 => {
             let status = Command::new(&args[1]).arg("-m").arg(&args[2])
                 .args(&args[3..]).status()?;
@@ -53,7 +57,7 @@ fn run() -> Result<()> {
             #[cfg(windows)] { gui::run()?; }
         }
         Some("help") | Some("--help") | None => println!(
-            "Neurothera 0.2\n  gui\n  compare MODEL LAYER GROUP KEEP MAX_ERROR [ACTIVATION|-] [CALIBRATION|-] [BUDGET_MIB]\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
+            "Neurothera 0.2\n  ternary INPUT.gguf OUTPUT.gguf [ffn|wide|all]\n  gui\n  compare MODEL LAYER GROUP KEEP MAX_ERROR [ACTIVATION|-] [CALIBRATION|-] [BUDGET_MIB]\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
         _ => return Err("invalid arguments; use neurothera help".into()),
     }
     Ok(())

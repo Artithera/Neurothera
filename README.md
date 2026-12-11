@@ -74,3 +74,13 @@ Compare five diagnostic rankings and an optional sixth predictive baseline. Argu
 ### Studio interface
 
 The native Windows GUI uses a dark, resizable two panel workspace with model browsing, live experiment status, a selectable monospace results console, copy and clear actions, and nonblocking experiment execution. Dark title bars and native control scrollbars depend on Windows theme support. The research engine and CLI are unchanged.
+
+## Offline ternary export
+
+```sh
+cargo run --release --locked -- ternary model/input.gguf model/output-ternary.gguf ffn
+```
+
+Neurothera now writes ordinary GGUF with upstream Q2_0 tensor type 42 (64 weights / 18 bytes). It emits only the three codes for negative scale, zero and positive scale. It uses blockwise least squares scale fitting with two starts and four refinement iterations, not activation calibration or BitNet training. It directly reads IQ4_XS, Q5_K, BF16, F16 and F32 without a full precision checkpoint in memory. Processing batches are bounded and scale fitting is parallel. Original model weights, metadata and tensor dimensions are preserved except selected tensor payloads/types, offsets and the global file type hint. No custom runtime is needed if the installed stock llama.cpp supports Q2_0 on the required backend. Actual load, quality, speed and power remain to be measured.
+
+Scopes: `ffn` (recommended first experiment, only FFN matrices), `wide` (FFN and eligible quantized block matrices, excluding names containing ssm, norm or nextn), `all` (aggressive, all eligible 2D matrices including embeddings and recurrent projections). Never overwrites an existing file. On reported failure removes incomplete destination; abrupt termination may leave a partial file. Single file qwen35 only. No activation calibration yet. See [upstream block layout](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h) and [type IDs](https://github.com/ggml-org/llama.cpp/blob/master/ggml/include/ggml.h).
