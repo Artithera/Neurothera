@@ -1,0 +1,53 @@
+mod gguf;
+mod probe;
+
+use std::{env, error::Error, path::Path, process::Command};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+fn gib(n: u64) -> f64 { n as f64 / 1073741824.0 }
+
+fn run() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("inspect") if args.len() == 2 => {
+            let m = gguf::Model::open(Path::new(&args[1]))?;
+            println!("Architecture: {}", m.architecture);
+            println!("Tensors: {}", m.tensors.len());
+            let mut types = std::collections::BTreeMap::<u32, (u64,u64)>::new();
+            let mut ffn = 0u64;
+            for t in &m.tensors {
+                let e = types.entry(t.kind).or_default();
+                e.0 += t.elements;
+                e.1 += t.bytes;
+                if t.name.contains("ffn_gate.weight") || t.name.contains("ffn_up.weight") || t.name.contains("ffn_down.weight") { ffn += t.bytes; }
+            }
+            let bytes: u64 = types.values().map(|x| x.1).sum();
+            let params: u64 = types.values().map(|x| x.0).sum();
+            println!("Tensor elements: {params}");
+            println!("Encoded tensor payload: {:.3} GiB", gib(bytes));
+            println!("Dense FFN payload: {:.3} GiB", gib(ffn));
+            for (kind,(n,b)) in types { println!("  type {kind}: {n} elements, {:.3} GiB", gib(b)); }
+            println!("Payload is not measured RAM or VRAM. Runtime state and cache are additional.");
+        }
+        Some("probe") if (4..=5).contains(&args.len()) => {
+            let layer: u32 = args[2].parse()?;
+            let keep: f64 = args[3].parse()?;
+            let seed: u64 = args.get(4).map(|x| x.parse()).transpose()?.unwrap_or(42);
+            let m = gguf::Model::open(Path::new(&args[1]))?;
+            probe::run(&m, Path::new(&args[1]), layer, keep, seed)?;
+        }
+        Some("baseline") if args.len() >= 3 => {
+            let status = Command::new(&args[1]).arg("-m").arg(&args[2])
+                .args(&args[3..]).status()?;
+            if !status.success() { return Err(format!("benchmark exited with {status}").into()); }
+        }
+        Some("help") | Some("--help") | None => println!(
+            "Neurothera 0.1\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
+        _ => return Err("invalid arguments; use neurothera help".into()),
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(e) = run() { eprintln!("error: {e}"); std::process::exit(1); }
+}

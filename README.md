@@ -1,0 +1,62 @@
+# Neurothera
+
+A Rust research engine for adaptive execution of pretrained dense language models. Inspired by [Synthera](https://github.com/multicody10/Synthera), but designed to preserve existing models rather than train a new architecture from scratch.
+
+**Primary objective:** reduce peak RAM, VRAM, memory traffic and energy per correct task while increasing useful throughput and preserving model capabilities. Disk size is secondary. The original GGUF is never modified.
+
+## Initial implementation
+
+- Dependency free Rust CLI with a bounded GGUF v2/v3 little endian tensor directory reader.
+- Tensor inventory and exact encoded payload accounting for supported GGML types.
+- Real weight, isolated dense SwiGLU feed forward experiment using group selection after gate evaluation. Sparse execution skips selected up projection rows and down projection column ranges, rather than masking the result of a dense multiplication.
+- Scalar reference decoders for F32, F16, BF16, Q4_0, Q8_0, IQ4_NL, IQ4_XS, Q4_K, Q5_K and Q6_K. Other recognized storage types can be inspected but not executed.
+- External llama-bench adapter for recording an optimized full model baseline. It is not a Neurothera inference backend.
+
+## Build
+
+Install stable Rust.
+
+```sh
+cargo build --release --locked
+cargo test --locked
+```
+
+## Inspect a model
+
+```sh
+cargo run --release -- inspect path/to/model.gguf
+```
+
+## Experiment with real weights
+
+```sh
+cargo run --release -- probe path/to/model.gguf 0 0.50 42
+cargo run --release -- probe path/to/model.gguf 0 1.00 42
+```
+
+Arguments: GGUF, layer index, retained fraction of 256 neuron groups, optional deterministic synthetic input seed. The 100% control should reproduce the dense output. Start with Qwen3.5 9B Defiant Fable IQ4_XS MTP. This is a candidate, not verified compatibility with that exact checkpoint. The probe requires conventional dense GGUF gate, up and down weight names and compatible shapes; it does not implement attention, DeltaNet, normalization, tokenizer, MTP, or full generation. Some model tensors may use unsupported encodings. No model is downloaded or redistributed.
+
+The gate is fully evaluated, then groups are ranked by squared SiLU gate magnitude. The up projection evaluates only selected rows; the down projection reads only corresponding column groups. The reference and candidate both stream weights from the original file. Logical bytes requested are counted separately from elapsed time; neither is a measure of physical SSD traffic, process memory or energy. OS file cache and random seeks may dominate timing. Synthetic input error is not evidence of language quality.
+
+## Full model baseline
+
+Supply a separately installed compatible llama.cpp benchmark binary. The Rust adapter passes arguments directly without a shell.
+
+```sh
+cargo run --release -- baseline path/to/llama-bench.exe path/to/model.gguf -p 512 -n 128 -ngl 99 -r 5 -o json
+```
+
+Use identical model, runtime build, context, prompt, decoding settings and GPU power settings for comparisons. Record full system wall energy when available, GPU telemetry separately, and peak process RAM and GPU allocation. Do not claim improvements until measured.
+
+## Roadmap
+
+1. Validate reference decoders against GGML on known blocks and exact model fixtures.
+2. Capture real hidden activations from the full model; compare gate selection with activation magnitude and predictive routing. Calibrate on one dataset and validate on disjoint prompts.
+3. Develop contiguous group layouts and a budgeted residency cache, with prefetch and dense fallback. Optimize for bytes actually transferred and reused, not merely zero counts.
+4. Implement CUDA kernels for Pascal SM 6.1 and AVX2 CPU paths. No requirement for Tensor Cores. Benchmark against a tuned llama.cpp baseline.
+5. Integrate Qwen hybrid attention and recurrent state, then MTP, and evaluate reasoning, code, instruction fidelity, perplexity and long context behavior.
+6. Search the Pareto frontier of quality, latency, peak RAM/VRAM and joules per successful task.
+
+See [research protocol](docs/RESEARCH.md). This is an early reference implementation, not a working full language model runtime, nor a demonstrated speed or power improvement.
+
+Format references: [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), [GGML quantization implementation](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c), [llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench).

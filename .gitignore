@@ -1,0 +1,5 @@
+/target/
+/models/
+/results/
+*.gguf
+*.safetensors
