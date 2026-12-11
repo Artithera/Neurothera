@@ -60,3 +60,13 @@ Use identical model, runtime build, context, prompt, decoding settings and GPU p
 See [research protocol](docs/RESEARCH.md). This is an early reference implementation, not a working full language model runtime, nor a demonstrated speed or power improvement.
 
 Format references: [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md), [GGML quantization implementation](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c), [llama-bench](https://github.com/ggml-org/llama.cpp/tree/master/tools/llama-bench).
+
+## Neurothera Studio and comparative routing (0.2)
+
+Run `cargo run --release --locked -- gui` on Windows, or double click the release executable. Enter a GGUF path and select Inspect or Compare routing. The native Win32 interface runs the same Rust CLI in a background child process and shows its output.
+
+```sh
+cargo run --release --locked -- compare model.gguf 0 256 0.50 0.05 - - 64
+```
+
+Compare five diagnostic rankings and an optional sixth predictive baseline. Arguments are layer, group size, retention, relative error tolerance, evaluation f32 path (or dash), calibration f32 path (or dash), and research workspace MiB. Use [real activation format](docs/ACTIVATIONS.md) for independent captured hidden activations. The group buffer is contiguous in memory; it is not a persistent repacked model or a GPU residency engine. Timing excludes offline ranking for gate and activation replay. The original [retention experiment](docs/RETENTION_BASELINE.md) is preserved. No CUDA, GPU telemetry, energy measurement or end to end inference is implemented yet.

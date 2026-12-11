@@ -1,5 +1,7 @@
 mod gguf;
 mod probe;
+mod research;
+#[cfg(windows)] mod gui;
 
 use std::{env, error::Error, path::Path, process::Command};
 
@@ -36,13 +38,21 @@ fn run() -> Result<()> {
             let m = gguf::Model::open(Path::new(&args[1]))?;
             probe::run(&m, Path::new(&args[1]), layer, keep, seed)?;
         }
+        Some("compare") if (6..=9).contains(&args.len()) => research::run(&args[1..])?,
+        Some("gui") => {
+            #[cfg(windows)] { gui::run()?; }
+            #[cfg(not(windows))] { return Err("native GUI requires Windows".into()); }
+        }
         Some("baseline") if args.len() >= 3 => {
             let status = Command::new(&args[1]).arg("-m").arg(&args[2])
                 .args(&args[3..]).status()?;
             if !status.success() { return Err(format!("benchmark exited with {status}").into()); }
         }
+        None if cfg!(windows) => {
+            #[cfg(windows)] { gui::run()?; }
+        }
         Some("help") | Some("--help") | None => println!(
-            "Neurothera 0.1\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
+            "Neurothera 0.2\n  gui\n  compare MODEL LAYER GROUP KEEP MAX_ERROR [ACTIVATION|-] [CALIBRATION|-] [BUDGET_MIB]\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
         _ => return Err("invalid arguments; use neurothera help".into()),
     }
     Ok(())

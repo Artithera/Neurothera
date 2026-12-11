@@ -1,5 +1,8 @@
 /target/
 /models/
+/model/
 /results/
 *.gguf
 *.safetensors
+*.ntpack
+*.f32
