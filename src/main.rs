@@ -4,6 +4,7 @@ mod research;
 mod memory;
 mod ternary;
 mod calibration;
+mod covariance;
 mod optimize;
 #[cfg(windows)] mod gui;
 
@@ -52,6 +53,10 @@ fn run() -> Result<()> {
         }
         Some("optimize") if (6..=9).contains(&args.len()) => optimize::run(&args[1..])?,
         Some("validate") if (6..=9).contains(&args.len()) => optimize::validate(&args[1..])?,
+        Some("calibrated-cov") if args.len()==5 => {
+            let layers:Vec<u32>=args[4].split(',').map(str::parse).collect::<std::result::Result<_,_>>()?;
+            ternary::convert_cov(Path::new(&args[1]),Path::new(&args[2]),&layers,Path::new(&args[3]))?;
+        }
         Some("calibrated") if args.len()==5 => {
             let layers:Vec<u32>=args[4].split(',').map(str::parse).collect::<std::result::Result<_,_>>()?;
             if layers.is_empty(){return Err("choose one or more layers".into());}
@@ -67,7 +72,7 @@ fn run() -> Result<()> {
             #[cfg(windows)] { gui::run()?; }
         }
         Some("help") | Some("--help") | None => println!(
-            "Neurothera 0.3\n  optimize ORIGINAL LLAMA_DIR CALIBRATION VALIDATION NEW_OUTPUT_DIR [MAX_PPL_RATIO] [GPU_LAYERS] [CHUNKS]\n  validate ORIGINAL CANDIDATE LLAMA_DIR VALIDATION NEW_OUTPUT_DIR [MAX_PPL_RATIO] [GPU_LAYERS] [CHUNKS]\n  calibrated INPUT OUTPUT IMPORTANCE.dat LAYER_IDS_COMMA_SEPARATED\n  ternary INPUT.gguf OUTPUT.gguf [ffn|wide|all]\n  gui\n  compare MODEL LAYER GROUP KEEP MAX_ERROR [ACTIVATION|-] [CALIBRATION|-] [BUDGET_MIB]\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
+            "Neurothera 0.3\n  optimize ORIGINAL LLAMA_DIR CALIBRATION VALIDATION NEW_OUTPUT_DIR [MAX_PPL_RATIO] [GPU_LAYERS] [CHUNKS]\n  validate ORIGINAL CANDIDATE LLAMA_DIR VALIDATION NEW_OUTPUT_DIR [MAX_PPL_RATIO] [GPU_LAYERS] [CHUNKS]\n  calibrated INPUT OUTPUT IMPORTANCE.dat LAYER_IDS_COMMA_SEPARATED\n  calibrated-cov INPUT OUTPUT ACTIVATION_DIR LAYER_IDS_COMMA_SEPARATED\n  ternary INPUT.gguf OUTPUT.gguf [ffn|wide|all]\n  gui\n  compare MODEL LAYER GROUP KEEP MAX_ERROR [ACTIVATION|-] [CALIBRATION|-] [BUDGET_MIB]\n  inspect MODEL.gguf\n  probe MODEL.gguf LAYER KEEP_FRACTION [SEED]\n  baseline LLAMA_BENCH MODEL.gguf [BENCH_ARGS...]\nProbe uses synthetic activations and real weights; it does not generate text."),
         _ => return Err("invalid arguments; use neurothera help".into()),
     }
     Ok(())

@@ -108,3 +108,9 @@ cargo run --release --locked -- calibrated model/original.gguf model/candidate.g
 ```
 
 The importance matrix captures diagonal activation energy, not complete cross-channel covariance. This is not full CAT-Q, GPTQ, teacher reasoning distillation or layer reconstruction. Ternary codes still use standard Q2_0; sensitive layers remain at original precision. No guarantee of language quality, speed, energy or successful compression. See [llama-imatrix documentation](https://github.com/ggml-org/llama.cpp/tree/master/tools/imatrix) and [llama-perplexity](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity).
+
+### Optional correlated reconstruction
+
+`calibrated-cov INPUT.gguf OUTPUT.gguf ACTIVATION_DIR 0` uses an externally captured file named after each selected tensor, e.g. `blk.0.ffn_gate.weight.f32`. Each file contains 8–512 little endian F32 input vectors of the tensor's exact column width. Capture the inputs to the corresponding matrix multiplication, not its outputs; down projection inputs are the combined SwiGLU activations. Use a separate offline backend callback and independent validation text. Automatic raw activation capture is not implemented. Stock llama-imatrix supplies only diagonal energy; it cannot provide these files.
+
+Rust constructs damped 64 by 64 uncentered Gram blocks and performs two discrete coordinate descent sweeps with scale refitting, accepting only an objective improvement over the diagonal initialization. The correction is folded into Q2_0 codes and scales with no extra model tensors. This accounts for within-block correlations but not cross-block correlations or multilayer compensation. It is computationally expensive on a CPU; begin with one layer. Use validate afterwards. See docs/ACTIVATIONS.md for capture provenance. This is experimental, not an implementation of the complete GPTQ or CAT-Q algorithm.

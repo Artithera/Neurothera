@@ -87,6 +87,45 @@ fn fit_weighted(x:&[f32],importance:Option<&[f32]>)->([u8;18],f64,f64,usize){
 }
 #[cfg(test)]
 fn fit(x:&[f32])->([u8;18],f64,f64,usize){fit_weighted(x,None)}
+fn fit_correlated(x:&[f32],h:&[f32;4096])->([u8;18],f64,f64,usize){
+    use crate::covariance::{dot,gram_mul,loss};
+    let diag:[f32;64]=std::array::from_fn(|i|h[i*64+i]);
+    let (base,_,_,_)=fit_weighted(x,Some(&diag));
+    let w:[f32;64]=x.try_into().unwrap();
+    let initial_scale=half(&base[..2]);
+    let mut q:[f32;64]=std::array::from_fn(|i|((base[2+i/4]>>(2*(i%4)))&3) as f32-1.);
+    let mut scale=initial_scale;
+    let baseline_error:[f32;64]=std::array::from_fn(|i|w[i]-scale*q[i]);
+    let mut best=loss(h,&baseline_error);let mut best_bytes=base;
+    let hw=gram_mul(h,&w);
+    for _ in 0..2{
+        let e:[f32;64]=std::array::from_fn(|i|w[i]-scale*q[i]);
+        let mut grad=gram_mul(h,&e);
+        if scale>0.{
+            for i in 0..64{
+                let mut chosen=q[i];let mut change=0.;
+                for candidate in [-1.,0.,1.]{
+                    let delta=scale*(candidate-q[i]);
+                    let diff=delta*delta*h[i*64+i]-2.*delta*grad[i];
+                    if diff<change{change=diff;chosen=candidate;}
+                }
+                let delta=scale*(chosen-q[i]);q[i]=chosen;
+                if delta!=0.{for j in 0..64{grad[j]-=delta*h[j*64+i];}}
+            }
+        }
+        let denom=dot(&q,&gram_mul(h,&q));
+        if denom>0.{scale=half(&to_half((dot(&q,&hw)/denom).max(0.) as f32).to_le_bytes());}
+        let e:[f32;64]=std::array::from_fn(|i|w[i]-scale*q[i]);
+        let value=loss(h,&e);
+        if value<best{
+            best=value;let mut b=[0u8;18];b[..2].copy_from_slice(&to_half(scale).to_le_bytes());
+            for i in 0..64{let code=if scale==0.{1}else{(q[i]+1.) as u8};b[2+i/4]|=code<<(2*(i%4));}
+            best_bytes=b;
+        }
+    }
+    let zero=(0..64).filter(|&i|((best_bytes[2+i/4]>>(2*(i%4)))&3)==1).count();
+    (best_bytes,best,loss(h,&w),zero)
+}
 pub(crate) fn selected(t:&Tensor,scope:&str)->bool{
     if t.dims.len()!=2 || t.dims[0]%64!=0 || !matches!(t.kind,0|1|13|23|30){return false;}
     let ffn=[".ffn_gate.weight",".ffn_up.weight",".ffn_down.weight"].iter().any(|s|t.name.ends_with(s));
@@ -126,7 +165,7 @@ fn copy_n(r:&mut impl Read,w:&mut impl Write,n:u64)->Result<()>{
 }
 struct Cleanup{path:PathBuf,keep:bool}
 impl Drop for Cleanup{fn drop(&mut self){if !self.keep{let _=std::fs::remove_file(&self.path);}}}
-fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor,importance:Option<&[f32]>)->Result<(f64,f64,u64)>{
+fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor,importance:Option<&[f32]>,covariance:Option<&crate::covariance::Covariance>)->Result<(f64,f64,u64)>{
     let (block,bytes)=geometry(t.kind)?;
     let chunk_weights=65536u64;
     let mut left=t.elements;
@@ -151,7 +190,7 @@ fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor,importance:Option<&[f32
                 for (j,(x,y)) in xs.chunks_exact(64).zip(ys.chunks_exact_mut(18)).enumerate(){
                     let col=(first+(worker*stride+j)*64)%width;
                     let imp=importance.map(|v|&v[col..col+64]);
-                    let (b,ee,nn,zz)=fit_weighted(x,imp);y.copy_from_slice(&b);e+=ee;n+=nn;z+=zz as u64;
+                    let (b,ee,nn,zz)=if let Some(c)=covariance{fit_correlated(x,c.block(col))}else{fit_weighted(x,imp)};y.copy_from_slice(&b);e+=ee;n+=nn;z+=zz as u64;
                 }(e,n,z)
             })).collect();
             handles.into_iter().map(|h|h.join().expect("quantization worker panicked")).collect::<Vec<_>>()
@@ -165,6 +204,12 @@ pub fn convert(input:&Path,output:&Path,scope:&str)->Result<()>{
     convert_plan(input,output,scope,None,None)
 }
 pub(crate) fn convert_plan(input:&Path,output:&Path,scope:&str,layers:Option<&[u32]>,importance:Option<&crate::calibration::Importance>)->Result<()>{
+    convert_impl(input,output,scope,layers,importance,None)
+}
+pub(crate) fn convert_cov(input:&Path,output:&Path,layers:&[u32],dir:&Path)->Result<()>{
+    convert_impl(input,output,"ffn",Some(layers),None,Some(dir))
+}
+fn convert_impl(input:&Path,output:&Path,scope:&str,layers:Option<&[u32]>,importance:Option<&crate::calibration::Importance>,cov_dir:Option<&Path>)->Result<()>{
     if !matches!(scope,"ffn"|"wide"|"all"){return Err("scope must be ffn, wide or all".into());}
     let m=Model::open(input)?;
     if m.split{return Err("split GGUF is not supported".into());}
@@ -183,7 +228,7 @@ pub(crate) fn convert_plan(input:&Path,output:&Path,scope:&str,layers:Option<&[u
     }
     println!("Strict ternary Q2_0 | scope {scope} | {n}/{} tensors selected",m.tensors.len());
     println!("Encoded payload: {:.3} -> {:.3} GiB ({:.2}% reduction)",old as f64/1073741824.,new as f64/1073741824.,100.*(1.-new as f64/old as f64));
-    println!("Objective: {}. Capability retention is unverified.",if importance.is_some(){"activation-energy weighted squared error (diagonal approximation)"}else{"weight-only squared error"});
+    println!("Objective: {}. Capability retention is unverified.",if cov_dir.is_some(){"damped within-block activation Gram reconstruction"}else if importance.is_some(){"activation-energy weighted squared error (diagonal approximation)"}else{"weight-only squared error"});
     let mut src=BufReader::new(File::open(input)?);
     // Reserve destination exclusively; never overwrite any existing file, including source.
     let mut guard=Cleanup{path:output.to_owned(),keep:true};
@@ -209,7 +254,8 @@ pub(crate) fn convert_plan(input:&Path,output:&Path,scope:&str,layers:Option<&[u
         zeros(&mut dst,at-cursor)?;src.seek(SeekFrom::Start(t.offset))?;
         if kind==t.kind{copy_n(&mut src,&mut dst,t.bytes)?;}else{
             let imp=importance.map(|im|im.require(t)).transpose()?;
-            let (e,n,z)=quantize(&mut src,&mut dst,t,imp)?;converted+=1;
+            let cov=cov_dir.map(|dir|crate::covariance::Covariance::load(dir,t)).transpose()?;
+            let (e,n,z)=quantize(&mut src,&mut dst,t,imp,cov.as_ref())?;converted+=1;
             println!("[{converted}/{n_t}] tensor {}/{} {}: relative objective L2 {:.6}; zero codes {:.1}%; elapsed {:.1}s",i+1,m.tensors.len(),t.name,if n>0.{(e/n).sqrt()}else{0.},100.*z as f64/t.elements as f64,start.elapsed().as_secs_f64(),n_t=types.iter().zip(&m.tensors).filter(|(k,t)|**k!=t.kind).count());
         }
         cursor=at+bytes;
@@ -232,6 +278,18 @@ pub(crate) fn convert_plan(input:&Path,output:&Path,scope:&str,layers:Option<&[u
         let s=half(&b[..2]);assert_eq!(s,0.5);
         for (i,&v) in x.iter().enumerate(){let q=b[2+i/4]>>(2*(i%4))&3;assert!(q<3);assert_eq!((q as f32-1.)*s,v);}
         let (b,_,_,z)=fit(&[0.;64]);assert_eq!(z,64);assert!(b[2..].iter().all(|&v|v==0x55));
+    }
+    #[test]fn correlated_refinement_never_worse(){
+        use crate::covariance::loss;
+        let mut h=[0.;4096];
+        for i in 0..64{for j in 0..64{h[i*64+j]=if i==j{2.}else{0.5};}}
+        let x:[f32;64]=std::array::from_fn(|i|((i*37%65) as f32-32.)/32.);
+        let (base,_,_,_)=fit_weighted(&x,Some(&[2.;64]));
+        let (out,e,_,_)=fit_correlated(&x,&h);
+        let unpack=|b:&[u8;18]| -> [f32;64] {let s=half(b);std::array::from_fn(|i|x[i]-s*(((b[2+i/4]>>(2*(i%4)))&3) as f32-1.))};
+        assert!(loss(&h,&unpack(&out))<=loss(&h,&unpack(&base))+1e-5);
+        assert!((e-loss(&h,&unpack(&out))).abs()<1e-5);
+        assert!((0..64).all(|i|((out[2+i/4]>>(2*(i%4)))&3)!=3));
     }
     #[test]fn half_roundtrip(){for v in [0.,0.00001,0.125,0.5,1.,10.,65504.]{let a=half(&to_half(v).to_le_bytes());assert!((a-v).abs()<=v*0.001+0.00000003);}}
     #[test]fn export_fixture(){
