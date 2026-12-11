@@ -34,6 +34,7 @@ struct Packed {
     file:File, h:usize, n:usize, group:usize,
     kinds:[u32;3], stride:[usize;3], group_bytes:usize,
     offsets:[u64;3], data:Vec<u8>, physical_requests:u64, logical:u64,
+    packed:Option<(File,TempPath)>,
 }
 impl Packed {
     fn new(path:&Path,g:&Tensor,u:&Tensor,d:&Tensor,group:usize,budget:usize)->Result<Self> {
@@ -49,14 +50,18 @@ impl Packed {
         let group_bytes=(stride[0]+stride[1]).checked_mul(group).and_then(|x|x.checked_add(stride[2]*h)).ok_or("group size overflow")?;
         if group_bytes>budget {return Err("budget too small for one packed group".into());}
         Ok(Self{file:File::open(path)?,h,n,group,kinds:[g.kind,u.kind,d.kind],stride,group_bytes,
-            offsets:[g.offset,u.offset,d.offset],data:vec![0;group_bytes],physical_requests:0,logical:0})
+            offsets:[g.offset,u.offset,d.offset],data:vec![0;group_bytes],physical_requests:0,logical:0,packed:None})
     }
     // A reusable contiguous group buffer. Gate/up rows are contiguous in GGUF;
     // down columns are gathered once for each group. No persistent repacking claim.
     fn read_part(&mut self,id:usize,part:usize)->Result<()> {
         let a=self.stride[0]*self.group; let b=a+self.stride[1]*self.group;
         let (start,end)=match part {0=>(0,a),1=>(a,b),_=>(b,self.group_bytes)};
-        if part<2 {
+        if let Some((f,_))=&mut self.packed {
+            f.seek(SeekFrom::Start((id*self.group_bytes+start) as u64))?;
+            f.read_exact(&mut self.data[start..end])?;
+            self.physical_requests+=1;
+        } else if part<2 {
             self.file.seek(SeekFrom::Start(self.offsets[part]+(id*(end-start)) as u64))?;
             self.file.read_exact(&mut self.data[start..end])?;
             self.physical_requests+=1;
@@ -69,6 +74,20 @@ impl Packed {
             }
         }
         self.logical+=(end-start) as u64; Ok(())
+    }
+    fn repack(&mut self)->Result<()> {
+        use std::io::Write;
+        let path=std::env::temp_dir().join(format!("neurothera-{}-{}.ntpack",std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+        let guard;
+        let mut f=std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        guard=TempPath(path);
+        for id in 0..self.n/self.group {
+            for part in 0..3 {self.read_part(id,part)?;}
+            f.write_all(&self.data)?;
+        }
+        f.flush()?;
+        self.packed=Some((f,guard));Ok(())
     }
     fn project(&self,part:usize,x:&[f32])->Vec<f32> {
         let start=match part {0=>0,1=>self.stride[0]*self.group,_=>(self.stride[0]+self.stride[1])*self.group};
@@ -107,6 +126,8 @@ impl Packed {
         sum.sqrt()
     }
 }
+struct TempPath(std::path::PathBuf);
+impl Drop for TempPath {fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
 struct Profile {dense:Vec<f32>,parts:Vec<Vec<f32>>,scores:[Vec<f64>;4],bytes:u64,seconds:f64}
 fn profile(p:&mut Packed,x:&[f32])->Result<Profile> {
     let t=Instant::now();let before=p.logical;
@@ -166,6 +187,22 @@ fn execute(p:&mut Packed,x:&[f32],order:&[usize],k:usize,mode:usize)->Result<(Ve
     }
     Ok((out,p.logical-b,t.elapsed().as_secs_f64(),p.physical_requests-calls))
 }
+fn online(p:&mut Packed,x:&[f32],k:usize,activation:bool)->Result<(Vec<f32>,u64,f64,u64)> {
+    let t=Instant::now();let b=p.logical;let calls=p.physical_requests;
+    let mut vectors=Vec::new();let mut scores=Vec::new();
+    for id in 0..p.n/p.group {
+        let gate=p.gate(id,x)?;
+        let v=if activation {p.activation(id,x,&gate)?}else{gate};
+        scores.push(norm(&v));vectors.push(v);
+    }
+    let mut selected=rank(&scores)[..k].to_vec();selected.sort_unstable();
+    let mut out=vec![0.;p.h];
+    for id in selected {
+        let a=if activation {std::mem::take(&mut vectors[id])}else{p.activation(id,x,&vectors[id])?};
+        let y=p.contribution(id,&a)?;accum(&mut out,&y,1.);
+    }
+    Ok((out,p.logical-b,t.elapsed().as_secs_f64(),p.physical_requests-calls))
+}
 fn report(name:&str,prof:&Profile,order:&[usize],k:usize,tol:f64) {
     let y=subset(prof,order,k);
     let n=threshold(prof,order,tol);
@@ -187,11 +224,14 @@ pub fn run(args:&[String])->Result<()> {
     let eval=if let Some(s)=activation {activations(Path::new(s),p.h,64)?}else{vec![synth(p.h,42)]};
     let cal=if let Some(s)=calibration {activations(Path::new(s),p.h,64)?}else{Vec::new()};
     if eval.iter().any(|a|cal.iter().any(|b|a==b)){return Err("evaluation and calibration contain identical activation vectors".into());}
-    let estimated=p.group_bytes.checked_add((count*p.h+(eval.len()+cal.len())*p.h+cal.len()*count+8*p.h+12*p.group+16*count)*8).ok_or("workspace overflow")?;
+    let estimated=p.group_bytes.checked_add((count*p.h+(eval.len()+cal.len())*p.h+cal.len()*count+8*p.h+12*p.group+16*count+p.n)*8).ok_or("workspace overflow")?;
     if estimated>budget {return Err(format!("estimated research workspace {estimated} bytes exceeds {budget} byte budget").into());}
     println!("Layer {layer} | groups {count} x {group} | retained {:.3} | estimated research workspace {} bytes / {} MiB",keep,estimated,mib);
     println!("Activation source: {} | evaluation vectors {} | calibration vectors {}",if activation.is_some(){"external f32; provenance supplied by operator"}else{"synthetic seed 42"},eval.len(),cal.len());
     println!("Budget covers estimated research buffers, not process RSS, OS page cache or GPU allocation.");
+    let pack_timer=Instant::now();
+    p.repack()?;
+    println!("Temporary packed layer: {} bytes on disk; preparation {:.4}s (separate from evaluation)",p.group_bytes*count,pack_timer.elapsed().as_secs_f64());
     let mut learned=Vec::new();
     for (i,x) in cal.iter().enumerate() {
         println!("Calibration {}/{}",i+1,cal.len());
@@ -204,15 +244,17 @@ pub fn run(args:&[String])->Result<()> {
         let prof=profile(&mut p,x)?;
         let dense_order:Vec<_>=(0..count).collect();
         let (dense,base_bytes,base_sec,_)=execute(&mut p,x,&dense_order,count,2)?;
-        println!("Dense reference: {} bytes, {:.4}s; full profile {} bytes, {:.4}s; grouped control error {:.8}",base_bytes,base_sec,prof.bytes,prof.seconds,error(&dense,&prof.dense));
+        println!("Dense packed reference: {} bytes, {:.4}s; full profile {} bytes, {:.4}s; grouped control error {:.8}",base_bytes,base_sec,prof.bytes,prof.seconds,error(&dense,&prof.dense));
+        let packed=p.packed.take();
+        let (direct,_,direct_time,direct_calls)=execute(&mut p,x,&dense_order,count,2)?;
+        p.packed=packed;
+        println!("Direct GGUF reference: {:.4}s, {} read calls; packed/direct relative error {:.8}",direct_time,direct_calls,error(&direct,&dense));
         let orders=[rank(&prof.scores[0]),rank(&prof.scores[1]),rank(&prof.scores[2]),rank(&prof.scores[3]),greedy(&prof)];
         for (j,name) in ["gate magnitude","activation magnitude","sampled sensitivity","contribution norm","greedy residual oracle"].iter().enumerate() {
             report(name,&prof,&orders[j],k,tol);
             if j<2 {
-                let (out,bytes,sec,calls)=execute(&mut p,x,&orders[j],k,j)?;
-                // Routing rankings came from a full offline profile. These replay timings omit ranking,
-                // so they are lower bounds, not end-to-end online speed claims.
-                println!("  replay only: bytes={bytes}, time={sec:.4}s, read calls={calls}, error={:.6}; excludes offline ranking",error(&dense,&out));
+                let (out,bytes,sec,calls)=online(&mut p,x,k,j==1)?;
+                println!("  online: bytes={bytes}, time incl routing={sec:.4}s, read calls={calls}, error={:.6}",error(&dense,&out));
             }
         }
         if !learned.is_empty() {
@@ -227,6 +269,7 @@ pub fn run(args:&[String])->Result<()> {
     }
     println!("\nOffline tolerance counts require full reference output: not a deployable quality guarantee.");
     println!("Logical bytes and read calls are not physical disk traffic. Scalar CPU only; no VRAM or energy claims.");
+    if let Some((rss,peak))=crate::memory::process_memory(){println!("Process working set: {} bytes; lifetime peak: {} bytes (excludes filesystem cache and GPU)",rss,peak);}
     Ok(())
 }
 #[cfg(test)]mod tests{

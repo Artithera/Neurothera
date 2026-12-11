@@ -1,6 +1,7 @@
 mod gguf;
 mod probe;
 mod research;
+mod memory;
 #[cfg(windows)] mod gui;
 
 use std::{env, error::Error, path::Path, process::Command};
