@@ -6,7 +6,7 @@ use std::{fs::{File,OpenOptions},io::{BufReader,BufWriter,Read,Write,Seek,SeekFr
 const Q2:u32=42;
 const IQ4:[f32;16]=[-127.,-104.,-83.,-65.,-49.,-35.,-22.,-10.,1.,13.,25.,38.,53.,69.,89.,113.];
 
-fn decode(kind:u32,b:&[u8],out:&mut [f32]){
+pub(crate) fn decode(kind:u32,b:&[u8],out:&mut [f32]){
     match kind {
         0=>out[0]=f32::from_le_bytes(b.try_into().unwrap()),
         1=>out[0]=half(b),
@@ -54,24 +54,25 @@ fn to_half(x:f32)->u16{
     let r=mant+0xfff+((mant>>13)&1);
     (((exp as u32)<<10)+(r>>13)).min(0x7bff) as u16
 }
-fn fit(x:&[f32])->([u8;18],f64,f64,usize){
+fn fit_weighted(x:&[f32],importance:Option<&[f32]>)->([u8;18],f64,f64,usize){
     // Alternating nearest ternary code assignment and least squares scale.
     // Two initial scales reduce sensitivity to outliers. This minimizes local
     // weight reconstruction error, not activation or language loss.
+    let weights=importance.unwrap_or(&[1.;64]);
     let mut abs=[0.;64];
-    let mut total=0f32;let mut max=0f32;let mut norm=0f64;
-    for (i,&w) in x.iter().enumerate(){let a=w.abs();abs[i]=a;total+=a;max=max.max(a);norm+=(w as f64).powi(2);}
+    let mut total=0f32;let mut mass=0f32;let mut max=0f32;let mut norm=0f64;
+    for (i,&w) in x.iter().enumerate(){let a=w.abs();abs[i]=a;total+=a*weights[i];mass+=weights[i];max=max.max(a);norm+=(w as f64).powi(2)*weights[i] as f64;}
     let mut best=f64::INFINITY;let mut scale=0u16;
-    for initial in [total/64.,max]{
+    for initial in [total/mass.max(1e-12),max]{
         let mut s=initial;
         for _ in 0..4{
-            let mut sum=0.;let mut count=0u32;
-            for &a in &abs{if a>s*0.5{sum+=a;count+=1;}}
-            if count==0{break;}s=sum/count as f32;
+            let mut sum=0.;let mut count=0.;
+            for (&a,&w) in abs.iter().zip(weights){if a>s*0.5{sum+=a*w;count+=w;}}
+            if count<=0.{break;}s=sum/count;
         }
         let h=to_half(s);let actual=half(&h.to_le_bytes());
-        let err: f64=abs.iter().map(|&a|{
-            let v=if a>actual*0.5{a-actual}else{a};(v as f64).powi(2)
+        let err: f64=abs.iter().zip(weights).map(|(&a,&w)|{
+            let v=if a>actual*0.5{a-actual}else{a};(v as f64).powi(2)*w as f64
         }).sum();
         if err<best{best=err;scale=h;}
     }
@@ -84,7 +85,9 @@ fn fit(x:&[f32])->([u8;18],f64,f64,usize){
     }
     (b,best,norm,zeros)
 }
-fn selected(t:&Tensor,scope:&str)->bool{
+#[cfg(test)]
+fn fit(x:&[f32])->([u8;18],f64,f64,usize){fit_weighted(x,None)}
+pub(crate) fn selected(t:&Tensor,scope:&str)->bool{
     if t.dims.len()!=2 || t.dims[0]%64!=0 || !matches!(t.kind,0|1|13|23|30){return false;}
     let ffn=[".ffn_gate.weight",".ffn_up.weight",".ffn_down.weight"].iter().any(|s|t.name.ends_with(s));
     match scope{
@@ -95,6 +98,22 @@ fn selected(t:&Tensor,scope:&str)->bool{
         "all"=>true,
         _=>false
     }
+}
+pub(crate) fn layer_id(name:&str)->Option<u32>{name.strip_prefix("blk.")?.split('.').next()?.parse().ok()}
+pub(crate) fn sensitivity(path:&Path,t:&Tensor,imp:&[f32])->Result<f64>{
+    let (block,bytes)=geometry(t.kind)?;
+    let width=t.dims[0] as usize;let rows=t.dims[1] as usize;
+    let row_bytes=width/block as usize*bytes as usize;
+    let mut f=File::open(path)?;let mut raw=vec![0;row_bytes];let mut x=vec![0.;width];let mut e=0.;let mut n=0.;
+    // Uniformly spaced rows; identical deterministic samples for each layer.
+    let samples=rows.min(32);
+    for i in 0..samples{
+        let row=i*rows/samples;f.seek(SeekFrom::Start(t.offset+(row*row_bytes) as u64))?;f.read_exact(&mut raw)?;
+        for (b,v) in raw.chunks_exact(bytes as usize).zip(x.chunks_exact_mut(block as usize)){decode(t.kind,b,v);}
+        if x.iter().any(|v|!v.is_finite()){return Err("nonfinite sampled weights".into());}
+        for (a,w) in x.chunks_exact(64).zip(imp.chunks_exact(64)){let (_,ee,nn,_)=fit_weighted(a,Some(w));e+=ee;n+=nn;}
+    }
+    Ok(if n>0.{(e/n).sqrt()}else{0.})
 }
 fn align(x:u64,a:u64)->Result<u64>{Ok(x.checked_add(a-1).ok_or("alignment overflow")?&!(a-1))}
 fn zeros(w:&mut impl Write,n:u64)->Result<()>{
@@ -107,7 +126,7 @@ fn copy_n(r:&mut impl Read,w:&mut impl Write,n:u64)->Result<()>{
 }
 struct Cleanup{path:PathBuf,keep:bool}
 impl Drop for Cleanup{fn drop(&mut self){if !self.keep{let _=std::fs::remove_file(&self.path);}}}
-fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor)->Result<(f64,f64,u64)>{
+fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor,importance:Option<&[f32]>)->Result<(f64,f64,u64)>{
     let (block,bytes)=geometry(t.kind)?;
     let chunk_weights=65536u64;
     let mut left=t.elements;
@@ -123,13 +142,16 @@ fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor)->Result<(f64,f64,u64)>
         for (b,x) in raw.chunks_exact(bytes as usize).zip(decoded.chunks_exact_mut(block as usize)){decode(t.kind,b,x);}
         if decoded.iter().any(|v|!v.is_finite()){return Err(format!("nonfinite source weights in {}",t.name).into());}
         let groups=count as usize/64;
+        let first=(t.elements-left) as usize;let width=t.dims[0] as usize;
         encoded.resize(groups*18,0);
         let stride=groups.div_ceil(workers);
         let stats=std::thread::scope(|scope|{
-            let handles:Vec<_>=decoded.chunks(stride*64).zip(encoded.chunks_mut(stride*18)).map(|(xs,ys)|scope.spawn(move||{
+            let handles:Vec<_>=decoded.chunks(stride*64).zip(encoded.chunks_mut(stride*18)).enumerate().map(|(worker,(xs,ys))|scope.spawn(move||{
                 let mut e=0.;let mut n=0.;let mut z=0u64;
-                for (x,y) in xs.chunks_exact(64).zip(ys.chunks_exact_mut(18)){
-                    let (b,ee,nn,zz)=fit(x);y.copy_from_slice(&b);e+=ee;n+=nn;z+=zz as u64;
+                for (j,(x,y)) in xs.chunks_exact(64).zip(ys.chunks_exact_mut(18)).enumerate(){
+                    let col=(first+(worker*stride+j)*64)%width;
+                    let imp=importance.map(|v|&v[col..col+64]);
+                    let (b,ee,nn,zz)=fit_weighted(x,imp);y.copy_from_slice(&b);e+=ee;n+=nn;z+=zz as u64;
                 }(e,n,z)
             })).collect();
             handles.into_iter().map(|h|h.join().expect("quantization worker panicked")).collect::<Vec<_>>()
@@ -140,13 +162,17 @@ fn quantize(r:&mut impl Read,w:&mut impl Write,t:&Tensor)->Result<(f64,f64,u64)>
     Ok((es,ns,zs))
 }
 pub fn convert(input:&Path,output:&Path,scope:&str)->Result<()>{
+    convert_plan(input,output,scope,None,None)
+}
+pub(crate) fn convert_plan(input:&Path,output:&Path,scope:&str,layers:Option<&[u32]>,importance:Option<&crate::calibration::Importance>)->Result<()>{
     if !matches!(scope,"ffn"|"wide"|"all"){return Err("scope must be ffn, wide or all".into());}
     let m=Model::open(input)?;
     if m.split{return Err("split GGUF is not supported".into());}
     if m.architecture!="qwen35"{return Err("initial exporter is restricted to qwen35".into());}
-    let types:Vec<u32>=m.tensors.iter().map(|t|if selected(t,scope){Q2}else{t.kind}).collect();
+    let types:Vec<u32>=m.tensors.iter().map(|t|if selected(t,scope) && layers.is_none_or(|ls|layer_id(&t.name).is_some_and(|id|ls.contains(&id))){Q2}else{t.kind}).collect();
     let n=types.iter().zip(&m.tensors).filter(|(k,t)|**k!=t.kind).count();
     if n==0{return Err("no eligible tensors".into());}
+    if let Some(im)=importance {for (t,&kind) in m.tensors.iter().zip(&types){if kind!=t.kind{im.require(t)?;}}}
     let mut offset=0;let mut layout=Vec::new();let mut old=0u64;let mut new=0u64;
     for (t,&kind) in m.tensors.iter().zip(&types){
         let (block,size)=geometry(kind)?;
@@ -157,7 +183,7 @@ pub fn convert(input:&Path,output:&Path,scope:&str)->Result<()>{
     }
     println!("Strict ternary Q2_0 | scope {scope} | {n}/{} tensors selected",m.tensors.len());
     println!("Encoded payload: {:.3} -> {:.3} GiB ({:.2}% reduction)",old as f64/1073741824.,new as f64/1073741824.,100.*(1.-new as f64/old as f64));
-    println!("Experimental weight-only requantization; capability retention is unverified.");
+    println!("Objective: {}. Capability retention is unverified.",if importance.is_some(){"activation-energy weighted squared error (diagonal approximation)"}else{"weight-only squared error"});
     let mut src=BufReader::new(File::open(input)?);
     // Reserve destination exclusively; never overwrite any existing file, including source.
     let mut guard=Cleanup{path:output.to_owned(),keep:true};
@@ -182,8 +208,9 @@ pub fn convert(input:&Path,output:&Path,scope:&str)->Result<()>{
     for (i,((t,&kind),&(at,bytes))) in m.tensors.iter().zip(&types).zip(&layout).enumerate(){
         zeros(&mut dst,at-cursor)?;src.seek(SeekFrom::Start(t.offset))?;
         if kind==t.kind{copy_n(&mut src,&mut dst,t.bytes)?;}else{
-            let (e,n,z)=quantize(&mut src,&mut dst,t)?;converted+=1;
-            println!("[{converted}/{n_t}] tensor {}/{} {}: relative weight L2 {:.6}; zero codes {:.1}%; elapsed {:.1}s",i+1,m.tensors.len(),t.name,if n>0.{(e/n).sqrt()}else{0.},100.*z as f64/t.elements as f64,start.elapsed().as_secs_f64(),n_t=types.iter().zip(&m.tensors).filter(|(k,t)|**k!=t.kind).count());
+            let imp=importance.map(|im|im.require(t)).transpose()?;
+            let (e,n,z)=quantize(&mut src,&mut dst,t,imp)?;converted+=1;
+            println!("[{converted}/{n_t}] tensor {}/{} {}: relative objective L2 {:.6}; zero codes {:.1}%; elapsed {:.1}s",i+1,m.tensors.len(),t.name,if n>0.{(e/n).sqrt()}else{0.},100.*z as f64/t.elements as f64,start.elapsed().as_secs_f64(),n_t=types.iter().zip(&m.tensors).filter(|(k,t)|**k!=t.kind).count());
         }
         cursor=at+bytes;
     }

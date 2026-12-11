@@ -72,8 +72,8 @@ unsafe fn init_theme(){
 }
 enum Event{Line(String),Done(bool)}
 struct State{
-    fields:Vec<H>,labels:Vec<H>,log:H,buttons:[H;5],header:H,subtitle:H,
-    config:H,results:H,status:H,footer:H,rx:Option<Receiver<Event>>,text:String,
+    fields:Vec<H>,labels:Vec<H>,log:H,buttons:[H;6],header:H,subtitle:H,
+    config:H,results:H,status:H,footer:H,rx:Option<Receiver<Event>>,text:String,optimizing:bool,saved_fields:Vec<String>,
 }
 unsafe fn ctl(parent:H,cls:&str,name:&str,style:u32,id:usize,font_id:usize)->H{
     let c=CreateWindowExW(0,wide(cls).as_ptr(),wide(name).as_ptr(),style,0,0,1,1,parent,id as H,GetModuleHandleW(null()),null_mut());
@@ -99,12 +99,12 @@ unsafe fn layout(h:H,s:&State){
     let left=344;let pad=24;let right=left+pad*2;let rw=(w-right-pad).max(1);
     move_ctl(s.header,pad,17,440,38);
     move_ctl(s.subtitle,pad,57,w-pad*2,22);
-    move_ctl(s.config,pad,100,left,28);
+    move_ctl(s.config,pad,100,176,28);
     move_ctl(s.results,right,100,rw-190,28);
     move_ctl(s.status,right,132,rw,22);
     // Compact form with two columns for numeric experiment parameters.
     let half=(left-12)/2;
-    let layouts=[(pad,143,left-86),(pad,213,half),(pad+half+12,213,half),(pad,283,half),(pad+half+12,283,half),(pad,353,left),(pad,423,left),(pad,493,left)];
+    let layouts=if s.optimizing{[(pad,143,left-86),(pad,202,left),(pad,261,left),(pad,320,left),(pad,379,left),(pad,438,half),(pad+half+12,438,half),(pad,497,left)]}else{[(pad,143,left-86),(pad,213,half),(pad+half+12,213,half),(pad,283,half),(pad+half+12,283,half),(pad,353,left),(pad,423,left),(pad,493,left)]};
     for (i,&(x,y,fw)) in layouts.iter().enumerate(){
         move_ctl(s.labels[i],x,y,fw,20);
         move_ctl(s.fields[i],x,y+23,fw,30);
@@ -114,6 +114,7 @@ unsafe fn layout(h:H,s:&State){
     move_ctl(s.buttons[1],pad+half+12,562,half,36);
     move_ctl(s.buttons[3],w-pad-170,96,82,30);
     move_ctl(s.buttons[4],w-pad-80,96,80,30);
+    move_ctl(s.buttons[5],pad+180,96,164,30);
     move_ctl(s.log,right,164,rw,(hh-202).max(80));
     move_ctl(s.footer,pad,hh-28,w-pad*2,22);
     InvalidateRect(h,null(),1);
@@ -143,18 +144,35 @@ unsafe fn browse(h:H,field:H){
     f.flags=0x00080000|0x00001000|0x00000800|0x00000008;
     if GetOpenFileNameW(&mut f)!=0{SetWindowTextW(field,file.as_ptr());}
 }
+unsafe fn switch_mode(s:&mut State){
+    if s.rx.is_some(){return;}
+    let current:Vec<_>=s.fields.iter().map(|&h|get(h)).collect();
+    let model=current[0].clone();
+    let prior=std::mem::replace(&mut s.saved_fields,current);
+    s.optimizing=!s.optimizing;
+    let labels=if s.optimizing{
+        ["GGUF model","llama.cpp binary directory","Calibration text path","Validation text path","New output directory","Max PPL ratio","GPU layers","Validation chunks"]
+    }else{
+        ["GGUF model","Layer index","Group size","Retention fraction","Max relative error","Evaluation activations (optional)","Calibration activations (optional)","Workspace budget (MiB)"]
+    };
+    for i in 0..8{put(s.labels[i],labels[i]);put(s.fields[i],if i==0{&model}else{&prior[i]});}
+    put(s.config,if s.optimizing{"Model optimization"}else{"Research configuration"});
+    put(s.buttons[1],if s.optimizing{"Optimize model"}else{"Compare routing"});
+    put(s.buttons[5],if s.optimizing{"Research"}else{"Optimizer"});
+    put(s.status,if s.optimizing{"Ready | Calibration and CPU/GPU quality gates"}else{"Ready | Isolated layer research"});
+}
 unsafe fn launch(s:&mut State,inspect:bool){
     if s.rx.is_some(){return;}
     let v:Vec<_>=s.fields.iter().map(|&h|get(h)).collect();
     if v[0].trim().is_empty(){append(s,"Select a GGUF model first.");refresh(s);return;}
-    let args=if inspect{vec!["inspect".to_string(),v[0].clone()]}else{
+    let args=if !inspect && s.optimizing{vec!["optimize".into(),v[0].clone(),v[1].clone(),v[2].clone(),v[3].clone(),v[4].clone(),v[5].clone(),v[6].clone(),v[7].clone()]}else if inspect{vec!["inspect".to_string(),v[0].clone()]}else{
         vec!["compare".into(),v[0].clone(),v[1].clone(),v[2].clone(),v[3].clone(),v[4].clone(),
         if v[5].is_empty(){"-".into()}else{v[5].clone()},if v[6].is_empty(){"-".into()}else{v[6].clone()},v[7].clone()]
     };
     let (tx,rx)=mpsc::channel();s.rx=Some(rx);s.text.clear();
-    append(s,if inspect{"Inspecting model..."}else{"Running comparative routing experiment..."});refresh(s);
+    append(s,if inspect{"Inspecting model..."}else if s.optimizing{"Running calibrated progressive optimization..."}else{"Running comparative routing experiment..."});refresh(s);
     put(s.status,"Running  |  Processing model data");
-    for &b in &s.buttons[..3]{EnableWindow(b,0);}
+    for &b in &s.buttons[..3]{EnableWindow(b,0);}EnableWindow(s.buttons[5],0);
     for &f in &s.fields{EnableWindow(f,0);}
     thread::spawn(move||{
         let result=(||->std::io::Result<bool>{
@@ -202,7 +220,7 @@ unsafe extern "system" fn window(h:H,m:u32,w:W,l:L)->L{
         let config=ctl(h,"STATIC","Experiment configuration",CHILD,13,2);
         let results=ctl(h,"STATIC","Experiment results",CHILD,14,2);
         let status=ctl(h,"STATIC","Ready  |  Select a model to begin",CHILD,12,4);
-        let footer=ctl(h,"STATIC","NEUROTHERA  /  v0.2   |   CPU research runtime   |   Original model weights remain unchanged",CHILD,15,4);
+        let footer=ctl(h,"STATIC","NEUROTHERA  /  v0.3   |   CPU research runtime   |   Original model weights remain unchanged",CHILD,15,4);
         for (i,(label,value)) in [("GGUF model",""),("Layer index","0"),("Group size","256"),("Retention fraction","0.50"),("Max relative error","0.05"),("Evaluation activations (optional)",""),("Calibration activations (optional)",""),("Workspace budget (MiB)","64")].iter().enumerate(){
             labels.push(ctl(h,"STATIC",label,CHILD,200+i,0));
             fields.push(ctl(h,"EDIT",value,EDIT,100+i,0));
@@ -213,9 +231,10 @@ unsafe extern "system" fn window(h:H,m:u32,w:W,l:L)->L{
             ctl(h,"BUTTON","Browse",CHILD|TAB|0xB,4,0),
             ctl(h,"BUTTON","Copy",CHILD|TAB|0xB,5,0),
             ctl(h,"BUTTON","Clear",CHILD|TAB|0xB,6,0),
+            ctl(h,"BUTTON","Optimizer",CHILD|TAB|0xB,7,0),
         ];
         let log=ctl(h,"EDIT","",CHILD|TAB|0x00200000|0x0004|0x0040|0x0800,3,3);
-        let mut s=Box::new(State{fields,labels,log,buttons,header,subtitle,config,results,status,footer,rx:None,text:String::new()});
+        let mut s=Box::new(State{fields,labels,log,buttons,header,subtitle,config,results,status,footer,rx:None,text:String::new(),optimizing:false,saved_fields:vec![String::new(),String::new(),String::new(),String::new(),"results-ternary".into(),"1.10".into(),"99".into(),"4".into()]});
         append(&mut s,"Neurothera Studio");
         append(&mut s,"Select a GGUF model to inspect its tensor inventory or compare adaptive routing.");
         append(&mut s,"Results distinguish logical weight reads, execution time, numerical error and process memory.");
@@ -230,13 +249,14 @@ unsafe extern "system" fn window(h:H,m:u32,w:W,l:L)->L{
             0x111=>{
                 // Only button clicks. Edit notifications can be synchronous during layout and updates.
                 let id=w&0xffff;
-                if (w>>16)&0xffff!=0||!matches!(id,1|2|4|5|6){return 0;}
+                if (w>>16)&0xffff!=0||!matches!(id,1|2|4|5|6|7){return 0;}
                 if id==4{let field=(&(*p).fields)[0];browse(h,field);return 0;}
                 let s=&mut *p;
                 match id{
                     1=>launch(s,true),2=>launch(s,false),
                     5=>{SendMessageW(s.log,0xB1,0,-1);SendMessageW(s.log,0x301,0,0);SendMessageW(s.log,0xB1,usize::MAX,-1);},
                     6=>{s.text.clear();refresh(s);},
+                    7=>{switch_mode(s);layout(h,s);},
                     _=>{}
                 }return 0;
             }
@@ -251,7 +271,7 @@ unsafe extern "system" fn window(h:H,m:u32,w:W,l:L)->L{
                 if let Some(ok)=done.or(if disconnected{Some(false)}else{None}){
                     s.rx=None;
                     put(s.status,if ok{"Complete  |  Results available"}else{"Failed  |  See console for details"});
-                    for &b in &s.buttons[..3]{EnableWindow(b,1);}
+                    for &b in &s.buttons[..3]{EnableWindow(b,1);}EnableWindow(s.buttons[5],1);
                     for &f in &s.fields{EnableWindow(f,1);}
                 }return 0;
             }

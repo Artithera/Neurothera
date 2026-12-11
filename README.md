@@ -84,3 +84,27 @@ cargo run --release --locked -- ternary model/input.gguf model/output-ternary.gg
 Neurothera now writes ordinary GGUF with upstream Q2_0 tensor type 42 (64 weights / 18 bytes). It emits only the three codes for negative scale, zero and positive scale. It uses blockwise least squares scale fitting with two starts and four refinement iterations, not activation calibration or BitNet training. It directly reads IQ4_XS, Q5_K, BF16, F16 and F32 without a full precision checkpoint in memory. Processing batches are bounded and scale fitting is parallel. Original model weights, metadata and tensor dimensions are preserved except selected tensor payloads/types, offsets and the global file type hint. No custom runtime is needed if the installed stock llama.cpp supports Q2_0 on the required backend. Actual load, quality, speed and power remain to be measured.
 
 Scopes: `ffn` (recommended first experiment, only FFN matrices), `wide` (FFN and eligible quantized block matrices, excluding names containing ssm, norm or nextn), `all` (aggressive, all eligible 2D matrices including embeddings and recurrent projections). Never overwrites an existing file. On reported failure removes incomplete destination; abrupt termination may leave a partial file. Single file qwen35 only. No activation calibration yet. See [upstream block layout](https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-common.h) and [type IDs](https://github.com/ggml-org/llama.cpp/blob/master/ggml/include/ggml.h).
+
+## Calibrated progressive ternary optimization (0.3)
+
+The first full FFN weight-only conversion loaded in LM Studio but produced repetitive incoherent output at 29.04 tokens/sec. Do not deploy it. The new optimizer uses stock llama-imatrix to collect real activation energies from the original model. Rust fits ternary codes/scales with a clamped diagonal activation-energy weighted objective, ranks candidate layers by sampled weighted reconstruction error, and exports stages of 1, 4, 8, 16 and all eligible FFN layers. Each stage starts from the original. CPU and configured GPU perplexity must pass a relative threshold before a candidate is retained. Failed candidates are removed and progression stops; prior passing models survive. Only the last provisional passing candidate is renamed best.gguf. Sample output logs need human review.
+
+```sh
+cargo run --release --locked -- optimize model/original.gguf path/to/llama-bin data/calibration.txt data/validation.txt results-ternary 1.10 99 4
+```
+
+Use an existing llama.cpp binary directory containing llama-imatrix, llama-perplexity and llama-completion (or a compatible llama-cli), with Q2_0 support. Windows binaries need their accompanying DLLs. Use different representative plain text calibration and validation corpora (4 KiB to 64 MiB each, enough tokens for 16 and 4 chunks of 512). Output directory must not exist. Use GPU layers 0 for CPU only; CPU evaluation always runs. Default gate permits at most a 10% relative perplexity increase on either backend; this is not a claim of 90% capability retention. The same validation set is used for stage selection, so reserve a third independent final test corpus. For higher confidence increase chunks. The optimizer saves command logs, sample outputs and report.txt. It runs tools sequentially to avoid overlapping model memory. No model download or server modification. Original is immutable.
+
+Studio: click Optimizer, enter paths and settings, then Optimize model. Switch back to Research to retain previous experiments. CLI diagnostic for the failed export:
+
+```sh
+cargo run --release --locked -- validate model/original.gguf model/failed.gguf path/to/llama-bin data/validation.txt results-diagnostic 1.10 99 4
+```
+
+This compares CPU and GPU perplexity, and saves matched deterministic raw completion samples for both models on both backends. These samples are not chat template evaluation. A direct calibrated conversion using a previously generated legacy DAT matrix is also available:
+
+```sh
+cargo run --release --locked -- calibrated model/original.gguf model/candidate.gguf results-ternary/importance.dat 0,1,2
+```
+
+The importance matrix captures diagonal activation energy, not complete cross-channel covariance. This is not full CAT-Q, GPTQ, teacher reasoning distillation or layer reconstruction. Ternary codes still use standard Q2_0; sensitive layers remain at original precision. No guarantee of language quality, speed, energy or successful compression. See [llama-imatrix documentation](https://github.com/ggml-org/llama.cpp/tree/master/tools/imatrix) and [llama-perplexity](https://github.com/ggml-org/llama.cpp/tree/master/tools/perplexity).
